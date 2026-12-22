@@ -80,115 +80,23 @@ class DependencyUpdater {
         Map result = [repository: null, branch: null, status: 'FAILED', startedAt: Instant.now().toString()]
         File log = new File(logDir, "${id}.log")
         try {
-            String url = required(repo instanceof Map ? repo.path : repo, 'Repository URL')
-            if (url.startsWith('-') || url ==~ /(?i)https?:\/\/[^\/]*@.*/) {
-                throw new IllegalArgumentException('Invalid repository URL or embedded HTTP credentials')
-            }
+            String url = repositoryUrl(repo)
             result.repository = url
-            String name = url.replaceAll(/\/+$/, '').tokenize('/').last().replaceFirst(/\.git$/, '')
-            if (!(name ==~ /[A-Za-z0-9][A-Za-z0-9._-]*/)) {
-                throw new IllegalArgumentException('Cannot derive a safe repository directory name')
-            }
+            String name = repositoryName(url)
             log = new File(logDir, "${name}-${id}.log")
+
             String branch = required(group.branchName ?: group['branch-name'], 'Branch name')
             String commitMessage = required(group.commitMessage ?: group['commit-text'], 'Commit message')
             result.branch = branch
-            if (branch.startsWith('-') || (branch in ['release', 'HEAD'])) {
-                throw new IllegalArgumentException('Choose an update branch other than release or HEAD')
-            }
-            git(workRoot, log, ['check-ref-format', "refs/heads/${branch}"])
+            validateBranch(workRoot, log, branch)
+            Map settings = readDependencySettings(group)
 
-            Map parent = group.parent instanceof Map ? group.parent : [:]
-            Object requestedParent = parent.version ?: group.parentVersion
-            String parentVersion = requestedParent == null ? null : required(requestedParent, 'Parent version')
-            String parentCoordinate = parent.artifactId ? coordinate(parent) : null
-            List dependencies = group.dependencies == null ? [] : group.dependencies
-            List targets = dependencies.collect { dependency ->
-                if (!(dependency instanceof Map)) throw new IllegalArgumentException('Invalid dependency entry')
-                [coordinate: coordinate(dependency), version: required(dependency.version, 'Dependency version')]
-            }
-
-            File cwd = new File(workRoot, name)
-            if (cwd.exists()) {
-                if (!cwd.isDirectory() || cwd.canonicalFile.parentFile != workRoot.canonicalFile) {
-                    throw new IllegalStateException('Unsafe existing repository directory')
-                }
-                String top = git(cwd, log, ['rev-parse', '--show-toplevel'], true).output
-                if (new File(top).canonicalFile != cwd.canonicalFile) {
-                    throw new IllegalStateException('Existing directory is not a repository root')
-                }
-                String origin = git(cwd, log, ['remote', 'get-url', 'origin'], true).output
-                if (origin != url) throw new IllegalStateException('Existing repository origin does not match configuration')
-                git(cwd, log, ['stash', 'push', '--include-untracked', '-m', "dependency-updater ${id}"])
-                git(cwd, log, ['fetch', '--prune', 'origin'])
-            } else {
-                git(workRoot, log, ['clone', '--', url, cwd.absolutePath])
-            }
-
-            String current = git(cwd, log, ['branch', '--show-current'], true).output
-            String remoteRef = "refs/remotes/origin/${branch}"
-            String localRef = "refs/heads/${branch}"
-            if (refExists(cwd, log, remoteRef)) {
-                if (current != branch) {
-                    if (refExists(cwd, log, localRef)) git(cwd, log, ['checkout', branch])
-                    else git(cwd, log, ['checkout', '-b', branch, remoteRef])
-                }
-                // Save local-only commits before the requested hard reset.
-                if (git(cwd, log, ['merge-base', '--is-ancestor', 'HEAD', remoteRef], false, [0, 1]).code == 1) {
-                    git(cwd, log, ['update-ref', "refs/dependency-updater/backups/${id}", 'HEAD'])
-                }
-                git(cwd, log, ['reset', '--hard', remoteRef])
-            } else if (current != branch) {
-                if (refExists(cwd, log, 'refs/heads/release')) {
-                    git(cwd, log, ['checkout', 'release'])
-                } else {
-                    git(cwd, log, ['checkout', '-b', 'release', 'origin/release'])
-                }
-                git(cwd, log, ['pull', '--rebase', 'origin', 'release'])
-                if (refExists(cwd, log, localRef)) git(cwd, log, ['checkout', branch])
-                else git(cwd, log, ['checkout', '-b', branch])
-            }
-
-            if (!new File(cwd, 'pom.xml').isFile()) throw new IllegalStateException('Root pom.xml not found')
-            if (parentVersion) {
-                if (parentCoordinate) {
-                    String actual = evaluate(cwd, log, 'project.parent.groupId') + ':' + evaluate(cwd, log, 'project.parent.artifactId')
-                    if (actual != parentCoordinate) throw new IllegalStateException('Configured parent does not match POM parent')
-                }
-                mvn(cwd, log, ['versions:update-parent', "-DparentVersion=[${parentVersion}]",
-                               '-DallowDowngrade=true', "-DallowSnapshots=${parentVersion.endsWith('-SNAPSHOT')}",
-                               '-DgenerateBackupPoms=false'])
-                if (evaluate(cwd, log, 'project.parent.version') != parentVersion) {
-                    throw new IllegalStateException('Maven did not reach the configured parent version')
-                }
-            }
-            targets.each { target ->
-                mvn(cwd, log, ['versions:use-dep-version', "-Dincludes=${target.coordinate}",
-                               "-DdepVersion=${target.version}", "-DallowSnapshots=${target.version.endsWith('-SNAPSHOT')}",
-                               '-DgenerateBackupPoms=false'])
-            }
-
-            String oldVersion = evaluate(cwd, log, 'project.version')
-            String newVersion = nextVersion(oldVersion)
-            result.oldVersion = oldVersion
-            result.newVersion = newVersion
-            if (oldVersion != newVersion) {
-                mvn(cwd, log, ['versions:set', "-DnewVersion=${newVersion}", '-DgenerateBackupPoms=false'])
-            }
-
-            mvn(cwd, log, ['clean', 'test'])
-            mvn(cwd, log, ['clean'])
-            git(cwd, log, ['add', '-A'])
-            if (git(cwd, log, ['diff', '--cached', '--quiet'], false, [0, 1]).code == 0) {
-                result.status = 'SKIPPED'
-                result.message = 'No staged changes'
-            } else {
-                git(cwd, log, ['commit', '-m', commitMessage])
-                result.commitSha = git(cwd, log, ['rev-parse', 'HEAD'], true).output
-                git(cwd, log, ['push', '-u', 'origin', branch])
-                result.status = 'SUCCESS'
-                result.message = 'Committed and pushed'
-            }
+            File cwd = cloneOrRefreshRepository(workRoot, log, url, name, id)
+            checkoutTargetBranch(cwd, log, branch, id)
+            updateMavenDependencies(cwd, log, settings)
+            updateProjectVersion(cwd, log, result)
+            testAndCleanProject(cwd, log)
+            commitAndPushChanges(cwd, log, branch, commitMessage, result)
         } catch (Exception error) {
             result.message = error.message ?: error.class.simpleName
             log.append("\nFAILED: ${result.message}\n", 'UTF-8')
@@ -197,6 +105,141 @@ class DependencyUpdater {
             result.finishedAt = Instant.now().toString()
         }
         result
+    }
+
+    static String repositoryUrl(Object repo) {
+        String url = required(repo instanceof Map ? repo.path : repo, 'Repository URL')
+        if (url.startsWith('-') || url ==~ /(?i)https?:\/\/[^\/]*@.*/) {
+            throw new IllegalArgumentException('Invalid repository URL or embedded HTTP credentials')
+        }
+        url
+    }
+
+    static String repositoryName(String url) {
+        String name = url.replaceAll(/\/+$/, '').tokenize('/').last().replaceFirst(/\.git$/, '')
+        if (!(name ==~ /[A-Za-z0-9][A-Za-z0-9._-]*/)) {
+            throw new IllegalArgumentException('Cannot derive a safe repository directory name')
+        }
+        name
+    }
+
+    static void validateBranch(File workRoot, File log, String branch) {
+        if (branch.startsWith('-') || (branch in ['release', 'HEAD'])) {
+            throw new IllegalArgumentException('Choose an update branch other than release or HEAD')
+        }
+        git(workRoot, log, ['check-ref-format', "refs/heads/${branch}"])
+    }
+
+    static Map readDependencySettings(Map group) {
+        Map parent = group.parent instanceof Map ? group.parent : [:]
+        Object requestedParent = parent.version ?: group.parentVersion
+        String parentVersion = requestedParent == null ? null : required(requestedParent, 'Parent version')
+        String parentCoordinate = parent.artifactId ? coordinate(parent) : null
+        List dependencies = group.dependencies == null ? [] : group.dependencies
+        List targets = dependencies.collect { dependency ->
+            if (!(dependency instanceof Map)) throw new IllegalArgumentException('Invalid dependency entry')
+            [coordinate: coordinate(dependency), version: required(dependency.version, 'Dependency version')]
+        }
+        [parentVersion: parentVersion, parentCoordinate: parentCoordinate, targets: targets]
+    }
+
+    static File cloneOrRefreshRepository(File workRoot, File log, String url, String name, String id) {
+        File cwd = new File(workRoot, name)
+        if (cwd.exists()) {
+            if (!cwd.isDirectory() || cwd.canonicalFile.parentFile != workRoot.canonicalFile) {
+                throw new IllegalStateException('Unsafe existing repository directory')
+            }
+            String top = git(cwd, log, ['rev-parse', '--show-toplevel'], true).output
+            if (new File(top).canonicalFile != cwd.canonicalFile) {
+                throw new IllegalStateException('Existing directory is not a repository root')
+            }
+            String origin = git(cwd, log, ['remote', 'get-url', 'origin'], true).output
+            if (origin != url) throw new IllegalStateException('Existing repository origin does not match configuration')
+            git(cwd, log, ['stash', 'push', '--include-untracked', '-m', "dependency-updater ${id}"])
+            git(cwd, log, ['fetch', '--prune', 'origin'])
+        } else {
+            git(workRoot, log, ['clone', '--', url, cwd.absolutePath])
+        }
+        cwd
+    }
+
+    static void checkoutTargetBranch(File cwd, File log, String branch, String id) {
+        String current = git(cwd, log, ['branch', '--show-current'], true).output
+        String remoteRef = "refs/remotes/origin/${branch}"
+        String localRef = "refs/heads/${branch}"
+        if (refExists(cwd, log, remoteRef)) {
+            if (current != branch) {
+                if (refExists(cwd, log, localRef)) git(cwd, log, ['checkout', branch])
+                else git(cwd, log, ['checkout', '-b', branch, remoteRef])
+            }
+            // Save local-only commits before the requested hard reset.
+            if (git(cwd, log, ['merge-base', '--is-ancestor', 'HEAD', remoteRef], false, [0, 1]).code == 1) {
+                git(cwd, log, ['update-ref', "refs/dependency-updater/backups/${id}", 'HEAD'])
+            }
+            git(cwd, log, ['reset', '--hard', remoteRef])
+        } else if (current != branch) {
+            if (refExists(cwd, log, 'refs/heads/release')) {
+                git(cwd, log, ['checkout', 'release'])
+            } else {
+                git(cwd, log, ['checkout', '-b', 'release', 'origin/release'])
+            }
+            git(cwd, log, ['pull', '--rebase', 'origin', 'release'])
+            if (refExists(cwd, log, localRef)) git(cwd, log, ['checkout', branch])
+            else git(cwd, log, ['checkout', '-b', branch])
+        }
+    }
+
+    static void updateMavenDependencies(File cwd, File log, Map settings) {
+        String parentVersion = settings.parentVersion
+        String parentCoordinate = settings.parentCoordinate
+        List targets = settings.targets
+        if (!new File(cwd, 'pom.xml').isFile()) throw new IllegalStateException('Root pom.xml not found')
+        if (parentVersion) {
+            if (parentCoordinate) {
+                String actual = evaluate(cwd, log, 'project.parent.groupId') + ':' + evaluate(cwd, log, 'project.parent.artifactId')
+                if (actual != parentCoordinate) throw new IllegalStateException('Configured parent does not match POM parent')
+            }
+            mvn(cwd, log, ['versions:update-parent', "-DparentVersion=[${parentVersion}]",
+                           '-DallowDowngrade=true', "-DallowSnapshots=${parentVersion.endsWith('-SNAPSHOT')}",
+                           '-DgenerateBackupPoms=false'])
+            if (evaluate(cwd, log, 'project.parent.version') != parentVersion) {
+                throw new IllegalStateException('Maven did not reach the configured parent version')
+            }
+        }
+        targets.each { target ->
+            mvn(cwd, log, ['versions:use-dep-version', "-Dincludes=${target.coordinate}",
+                           "-DdepVersion=${target.version}", "-DallowSnapshots=${target.version.endsWith('-SNAPSHOT')}",
+                           '-DgenerateBackupPoms=false'])
+        }
+    }
+
+    static void updateProjectVersion(File cwd, File log, Map result) {
+        String oldVersion = evaluate(cwd, log, 'project.version')
+        String newVersion = nextVersion(oldVersion)
+        result.oldVersion = oldVersion
+        result.newVersion = newVersion
+        if (oldVersion != newVersion) {
+            mvn(cwd, log, ['versions:set', "-DnewVersion=${newVersion}", '-DgenerateBackupPoms=false'])
+        }
+    }
+
+    static void testAndCleanProject(File cwd, File log) {
+        mvn(cwd, log, ['clean', 'test'])
+        mvn(cwd, log, ['clean'])
+    }
+
+    static void commitAndPushChanges(File cwd, File log, String branch, String commitMessage, Map result) {
+        git(cwd, log, ['add', '-A'])
+        if (git(cwd, log, ['diff', '--cached', '--quiet'], false, [0, 1]).code == 0) {
+            result.status = 'SKIPPED'
+            result.message = 'No staged changes'
+        } else {
+            git(cwd, log, ['commit', '-m', commitMessage])
+            result.commitSha = git(cwd, log, ['rev-parse', 'HEAD'], true).output
+            git(cwd, log, ['push', '-u', 'origin', branch])
+            result.status = 'SUCCESS'
+            result.message = 'Committed and pushed'
+        }
     }
 
     static int execute(File scriptDir) {
